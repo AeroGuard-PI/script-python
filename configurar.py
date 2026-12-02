@@ -80,16 +80,16 @@ def garantir_maquina_padrao(conexao, cursor, empresa_id, mac):
     if len(maquinas) > 1:
         raise ValueError("Há mais de um cadastro para o mesmo MAC nesta empresa.")
 
-    if not maquinas:
-        hostname = os.uname().nodename[:50]
-        so = f"{os.uname().sysname} {os.uname().release}"[:50]
-        cursor.execute(
-            "INSERT INTO maquina (hostname, so, macAddress, fkEmpresa) VALUES (%s, %s, %s, %s)",
-            (hostname, so, mac, empresa_id),
-        )
-        maquina_id = cursor.lastrowid
-    else:
-        maquina_id = maquinas[0][0]
+    if maquinas:
+        return
+
+    hostname = os.uname().nodename[:50]
+    so = f"{os.uname().sysname} {os.uname().release}"[:50]
+    cursor.execute(
+        "INSERT INTO maquina (hostname, so, macAddress, fkEmpresa) VALUES (%s, %s, %s, %s)",
+        (hostname, so, mac, empresa_id),
+    )
+    maquina_id = cursor.lastrowid
 
     for nome in ("CPU", "Memória", "Disco", "Rede"):
         cursor.execute("SELECT id FROM componentes WHERE nome = %s", (nome,))
