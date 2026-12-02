@@ -218,7 +218,6 @@ def identificacao_maquina(conexao, cursor, informacoes=None):
         SELECT id FROM maquina
         WHERE fkEmpresa = %s
             AND LOWER(REPLACE(REPLACE(TRIM(macAddress), ':', ''), '-', '')) = %s
-        FOR UPDATE
     """
     cursor.execute(sql, (empresa_id, mac.replace(":", "")))
     maquinas = cursor.fetchall()
@@ -251,7 +250,7 @@ def obter_componentes(conexao, cursor, maquina_id, informacoes=None):
         cursor.execute("""
             SELECT id, disponibilidade FROM configuracao_maquina
             WHERE maquina_captura_id = %s AND componentes_id = %s
-            ORDER BY data_hora DESC, id DESC LIMIT 1 FOR UPDATE
+            ORDER BY data_hora DESC, id DESC LIMIT 1
         """, (maquina_id, componente_id))
         configuracao = cursor.fetchone()
         if configuracao is not None and configuracao[1] == 1:
