@@ -94,31 +94,17 @@ def garantir_maquina_padrao(conexao, cursor, empresa_id, mac):
     for nome in ("CPU", "Memória", "Disco", "Rede"):
         cursor.execute("SELECT id FROM componentes WHERE nome = %s", (nome,))
         comp_id = cursor.fetchone()[0]
-        cursor.execute("""
-            SELECT id FROM configuracao_maquina
-            WHERE maquina_captura_id = %s AND componentes_id = %s
-            ORDER BY id DESC LIMIT 1
-        """, (maquina_id, comp_id))
-        cfg = cursor.fetchone()
-        if cfg is None:
-            cursor.execute(
-                "INSERT INTO configuracao_maquina (disponibilidade, maquina_captura_id, componentes_id) VALUES (1, %s, %s)",
-                (maquina_id, comp_id),
-            )
-            cfg_id = cursor.lastrowid
-        else:
-            cfg_id = cfg[0]
+        cursor.execute(
+            "INSERT INTO configuracao_maquina (disponibilidade, maquina_captura_id, componentes_id) VALUES (1, %s, %s)",
+            (maquina_id, comp_id),
+        )
+        cfg_id = cursor.lastrowid
 
         for nivel, limite in (("ALERTA", 80), ("CRÍTICO", 90)):
             cursor.execute(
-                "SELECT id FROM discretizacao WHERE config_maquina_id = %s AND empresa_id = %s AND nivel_alerta = %s",
-                (cfg_id, empresa_id, nivel),
+                "INSERT INTO discretizacao (empresa_id, config_maquina_id, limite, nivel_alerta) VALUES (%s, %s, %s, %s)",
+                (empresa_id, cfg_id, limite, nivel),
             )
-            if cursor.fetchone() is None:
-                cursor.execute(
-                    "INSERT INTO discretizacao (empresa_id, config_maquina_id, limite, nivel_alerta) VALUES (%s, %s, %s, %s)",
-                    (empresa_id, cfg_id, limite, nivel),
-                )
     conexao.commit()
 
 
