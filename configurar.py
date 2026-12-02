@@ -68,15 +68,70 @@ def conectar(dados):
     )
 
 
+def garantir_maquina_padrao(conexao, cursor, empresa_id, mac):
+    mac_limpo = mac.strip().lower().replace(":", "").replace("-", "")
+    cursor.execute("""
+        SELECT id FROM maquina
+        WHERE fkEmpresa = %s
+          AND LOWER(REPLACE(REPLACE(TRIM(macAddress), ':', ''), '-', '')) = %s
+    """, (empresa_id, mac_limpo))
+    maquinas = cursor.fetchall()
+
+    if len(maquinas) > 1:
+        raise ValueError("Há mais de um cadastro para o mesmo MAC nesta empresa.")
+
+    if not maquinas:
+        hostname = os.uname().nodename[:50]
+        so = f"{os.uname().sysname} {os.uname().release}"[:50]
+        cursor.execute(
+            "INSERT INTO maquina (hostname, so, macAddress, fkEmpresa) VALUES (%s, %s, %s, %s)",
+            (hostname, so, mac, empresa_id),
+        )
+        maquina_id = cursor.lastrowid
+    else:
+        maquina_id = maquinas[0][0]
+
+    for nome in ("CPU", "Memória", "Disco", "Rede"):
+        cursor.execute("SELECT id FROM componentes WHERE nome = %s", (nome,))
+        comp_id = cursor.fetchone()[0]
+        cursor.execute("""
+            SELECT id FROM configuracao_maquina
+            WHERE maquina_captura_id = %s AND componentes_id = %s
+            ORDER BY id DESC LIMIT 1
+        """, (maquina_id, comp_id))
+        cfg = cursor.fetchone()
+        if cfg is None:
+            cursor.execute(
+                "INSERT INTO configuracao_maquina (disponibilidade, maquina_captura_id, componentes_id) VALUES (1, %s, %s)",
+                (maquina_id, comp_id),
+            )
+            cfg_id = cursor.lastrowid
+        else:
+            cfg_id = cfg[0]
+
+        for nivel, limite in (("ALERTA", 80), ("CRÍTICO", 90)):
+            cursor.execute(
+                "SELECT id FROM discretizacao WHERE config_maquina_id = %s AND empresa_id = %s AND nivel_alerta = %s",
+                (cfg_id, empresa_id, nivel),
+            )
+            if cursor.fetchone() is None:
+                cursor.execute(
+                    "INSERT INTO discretizacao (empresa_id, config_maquina_id, limite, nivel_alerta) VALUES (%s, %s, %s, %s)",
+                    (empresa_id, cfg_id, limite, nivel),
+                )
+    conexao.commit()
+
+
 def conferir(dados):
     if dados["MAC_ADDRESS"] not in interfaces().values():
         raise ValueError("O MAC salvo não pertence a esta EC2. Não copie a configuração de outra máquina.")
     with conectar(dados) as conexao:
         with conexao.cursor() as cursor:
-            cursor.execute("SELECT razao_social FROM empresa WHERE cnpj = %s", (dados["EMPRESA_CNPJ"],))
+            cursor.execute("SELECT id, razao_social FROM empresa WHERE cnpj = %s", (dados["EMPRESA_CNPJ"],))
             empresas = cursor.fetchall()
             if len(empresas) != 1:
                 raise ValueError("A empresa não foi encontrada no banco.")
+            empresa_id, razao_social = empresas[0]
             for nome in ("CPU", "Memória", "Disco", "Rede"):
                 cursor.execute("SELECT id FROM componentes WHERE nome = %s", (nome,))
                 if len(cursor.fetchall()) != 1:
@@ -85,7 +140,8 @@ def conferir(dados):
                            "AND TABLE_NAME='configuracao_maquina' AND COLUMN_NAME='disponibilidade'")
             if cursor.fetchone() != ("tinyint",):
                 raise ValueError("Atualize o banco para disponibilidade 0/1.")
-    return empresas[0][0]
+            garantir_maquina_padrao(conexao, cursor, empresa_id, dados["MAC_ADDRESS"])
+    return razao_social
 
 
 def ajustar_host_banco(entrada, host_padrao, porta_padrao):
@@ -159,7 +215,9 @@ def maquina(cursor, dados):
     linhas = cursor.fetchall()
     if len(linhas) > 1:
         raise ValueError("Existem máquinas duplicadas para a empresa e o MAC.")
-    return linhas[0][0] if linhas else None
+    if linhas:
+        return linhas[0][0]
+    return None
 
 
 def ultima():
