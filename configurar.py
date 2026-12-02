@@ -64,7 +64,7 @@ def conectar(dados):
     return mysql.connector.connect(
         host=dados["DB_HOST"], port=int(dados["DB_PORT"]), user=dados["DB_USER"],
         password=dados["DB_PASSWORD"], database="AeroGuard", autocommit=True,
-        connection_timeout=3, read_timeout=5, write_timeout=5
+        connection_timeout=10, read_timeout=20, write_timeout=20
     )
 
 
