@@ -323,6 +323,7 @@ def coletar_disco():
     instante = time.monotonic()
     io_disco = p.disk_io_counters()
     taxa_leitura = taxa_escrita = None
+
     if io_disco is not None:
         atual = (io_disco.read_bytes, io_disco.write_bytes, instante)
         if ultimo_io_disco is not None:
@@ -359,6 +360,7 @@ def coletar_cache_disco():
             "horario": agora,
             "cache_disco": None
         }
+
     raiz_home = HOST_ROOT / Path.home().relative_to(Path("/"))
     diretorios_cache = (HOST_ROOT / "var" / "cache", raiz_home / ".cache")
     total_bytes = 0
@@ -372,6 +374,7 @@ def coletar_cache_disco():
                     total_bytes += os.path.getsize(caminho)
                 except OSError:
                     pass
+
     return {
         "horario": agora,
         "cache_disco": total_bytes / (1024 ** 2)
@@ -388,9 +391,10 @@ def coletar_pastas_raiz():
             dispositivo_raiz = os.stat(item.path).st_dev
         except OSError:
             continue
+
         for raiz, diretorios, arquivos in os.walk(item.path, followlinks=False):
             diretorios[:] = [nome for nome in diretorios
-                              if not os.path.islink(os.path.join(raiz, nome))]
+                             if not os.path.islink(os.path.join(raiz, nome))]
             try:
                 if os.stat(raiz).st_dev != dispositivo_raiz:
                     diretorios.clear()
@@ -398,6 +402,7 @@ def coletar_pastas_raiz():
             except OSError:
                 diretorios.clear()
                 continue
+
             for arquivo in arquivos:
                 try:
                     caminho = os.path.join(raiz, arquivo)
@@ -414,12 +419,14 @@ def coletar_pastas_raiz():
 
 def capturas_extras_disco(cursor, maquina_id, componentes_ativos, leituras):
     global ultima_varredura_pastas #Para que seja possível pegar ele fora
+
     alvo = next(((cfg, comp) for cfg, comp, nome in componentes_ativos if nome == "Disco"), None) #For que percorre todos os componentes de disco ativos
     if alvo is None or "disco" not in leituras:
         return
     configuracao_id, componente_id = alvo
     disco = leituras["disco"] #Criando uma lista
     cache = coletar_cache_disco()
+
     linhas = [("Disco Livre", None, round(disco["disco_livre"], 2), "GiB", disco["horario"])]
     if disco.get("io_disco_disponivel"):
         if disco.get("taxa_leitura_mib_s") is not None:
@@ -428,11 +435,13 @@ def capturas_extras_disco(cursor, maquina_id, componentes_ativos, leituras):
             linhas.append(("Taxa de transferência", "Escrita", round(disco["taxa_escrita_mib_s"], 3), "MiB/s", disco["horario"]))
     if cache["cache_disco"] is not None:
         linhas.append(("Cache", "Diretórios de cache", round(cache["cache_disco"], 2), "MiB", cache["horario"]))
+
     if time.monotonic() - ultima_varredura_pastas >= INTERVALO_PASTAS: #verifica se já passou tempo suficiente desde a última varredura das pastas.
         pastas = coletar_pastas_raiz() #Executa a coleta
         ultima_varredura_pastas = time.monotonic() #Momento da varredura
         for nome, mb in pastas["pastas"]:
             linhas.append(("Pasta", f"/{nome}"[:50], round(mb, 2), "MB", pastas["horario"]))
+
     for tipo, descricao, valor, unidade, horario in linhas:
         cursor.execute("""
             INSERT INTO captura (descricao, tipo, valor, data_hora, unidade_medida, maquina_id,
@@ -706,7 +715,7 @@ def consulta_banco():
     try:
         conexao, cursor = conexao_bd()
         cursor.execute("""
-            SELECT c.tipo, c.valor, c.unidade_medida, c.componentes_id, c.maquina_id, m.fkEmpresa
+            SELECT c.tipo, c.descricao, c.valor, c.unidade_medida, c.componentes_id, c.maquina_id, m.fkEmpresa
             FROM captura c
             JOIN maquina m ON c.maquina_id = m.id
             JOIN empresa e ON m.fkEmpresa = e.id
@@ -721,7 +730,7 @@ def consulta_banco():
 
         print(tabulate(
                 resultado_bd,
-                headers=["Tipo", "Valor", "Unidade de medida", "ID componente", "ID Servidor", "ID empresa"],
+                headers=["Tipo", "Descrição", "Valor", "Unidade de medida", "ID componente", "ID Servidor", "ID empresa"],
                 tablefmt="grid"
             ))
     finally:
@@ -878,7 +887,7 @@ def menu_disco():
 | 2. Consultar espaço total e livre do disco                                           |
 | 3. Consultar tamanho dos diretórios de cache                                         |
 | 4. Consultar tamanho das pastas da raiz                                              |
-| 5. Consultar taxa de transferência do disco                                          |
+| 5. Consultar taxa de transferência do disco                                           |
 | 0. Para retornar                                                                     |
 +--------------------------------------------+-----------------------------------------+
 """)
@@ -939,9 +948,10 @@ def menu_disco():
             else:
                 taxa_leitura = f"Leitura: {leitura:.2f} MiB/s"
                 taxa_escrita = f"Escrita: {escrita:.2f} MiB/s"
+
             print("""
 +--------------------------------------------+-----------------------------------------+
-|                        TAXA DE TRANSFERÊNCIA DO DISCO                                |
+|                         TAXA DE TRANSFERÊNCIA DO DISCO                              |
 +--------------------------------------------+-----------------------------------------+
 | Horário da captura: {:<64} |
 | {:<84} |
@@ -961,11 +971,11 @@ def menu_disco():
                     JOIN maquina m ON c.maquina_id = m.id
                     JOIN empresa e ON m.fkEmpresa = e.id
                     WHERE e.cnpj = %s AND m.id = %s AND c.tipo = %s
-                    AND c.data_hora = (
-                        SELECT MAX(c2.data_hora)
-                        FROM captura c2
-                        WHERE c2.maquina_id = c.maquina_id AND c2.tipo = %s
-                    )
+                      AND c.data_hora = (
+                          SELECT MAX(c2.data_hora)
+                          FROM captura c2
+                          WHERE c2.maquina_id = c.maquina_id AND c2.tipo = %s
+                      )
                     ORDER BY c.tipo
                 """, (cnpj_da_empresa(), consultar_coleta()["maquina_id"], filtro_tipo, filtro_tipo))
                 resultados = cursor.fetchall()
@@ -1036,7 +1046,10 @@ def main():
     try:
         if not pronto.wait(20):
             raise ValueError("Não foi possível concluir a primeira coleta em 20 segundos.")
-        coleta = consultar_coleta()
+        try:
+            coleta = consultar_coleta()
+        except ValueError as erro:
+            raise ValueError(f"Falha na primeira coleta: {erro_coleta or erro}") from erro
         maquina_id = coleta["maquina_id"]
         print("""
 +--------------------------------------------+-----------------------------------------+
