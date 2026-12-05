@@ -350,7 +350,9 @@ funcoes_coleta = {
 #============== Dashboard individual ================
 PASTAS_IGNORADAS = ("proc", "sys", "dev", "run")
 INTERVALO_PASTAS = 60
-ultima_varredura_pastas = 0.0
+bloqueio_disco_extra = threading.Lock()
+cache_disco_atual = None
+pastas_disco_pendente = None
 
 def coletar_cache_disco():
     agora = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -412,34 +414,66 @@ def coletar_pastas_raiz():
         "pastas": pastas
     }
 
+def varredura_disco_segundo_plano(parar):
+    global cache_disco_atual, pastas_disco_pendente
+    ultima_varredura = 0.0
+    while not parar.is_set():
+        novo_cache = coletar_cache_disco()
+        with bloqueio_disco_extra:
+            cache_disco_atual = novo_cache
+
+        agora = time.monotonic()
+        if agora - ultima_varredura >= INTERVALO_PASTAS:
+            novas_pastas = coletar_pastas_raiz()
+            ultima_varredura = time.monotonic()
+            with bloqueio_disco_extra:
+                pastas_disco_pendente = novas_pastas
+
+        parar.wait(10)
+
+
 def capturas_extras_disco(cursor, maquina_id, componentes_ativos, leituras):
-    global ultima_varredura_pastas #Para que seja possível pegar ele fora
-    alvo = next(((cfg, comp) for cfg, comp, nome in componentes_ativos if nome == "Disco"), None) #For que percorre todos os componentes de disco ativos
+    global pastas_disco_pendente
+    alvo = None
+    for cfg, comp, nome in componentes_ativos:
+        if nome == "Disco":
+            alvo = (cfg, comp)
+            break
     if alvo is None or "disco" not in leituras:
         return
+
     configuracao_id, componente_id = alvo
-    disco = leituras["disco"] #Criando uma lista
-    cache = coletar_cache_disco()
+    disco = leituras["disco"]
+    with bloqueio_disco_extra:
+        cache = cache_disco_atual
+        pastas = pastas_disco_pendente
+        pastas_disco_pendente = None
+
     linhas = [("Disco Livre", None, round(disco["disco_livre"], 2), "GiB", disco["horario"])]
     if disco.get("io_disco_disponivel"):
         if disco.get("taxa_leitura_mib_s") is not None:
             linhas.append(("Taxa de transferência", "Leitura", round(disco["taxa_leitura_mib_s"], 3), "MiB/s", disco["horario"]))
         if disco.get("taxa_escrita_mib_s") is not None:
             linhas.append(("Taxa de transferência", "Escrita", round(disco["taxa_escrita_mib_s"], 3), "MiB/s", disco["horario"]))
-    if cache["cache_disco"] is not None:
+    if cache is not None and cache.get("cache_disco") is not None:
         linhas.append(("Cache", "Diretórios de cache", round(cache["cache_disco"], 2), "MiB", cache["horario"]))
-    if time.monotonic() - ultima_varredura_pastas >= INTERVALO_PASTAS: #verifica se já passou tempo suficiente desde a última varredura das pastas.
-        pastas = coletar_pastas_raiz() #Executa a coleta
-        ultima_varredura_pastas = time.monotonic() #Momento da varredura
+    if pastas is not None:
         for nome, mb in pastas["pastas"]:
             linhas.append(("Pasta", f"/{nome}"[:50], round(mb, 2), "MB", pastas["horario"]))
+
+    valores_insert = []
     for tipo, descricao, valor, unidade, horario in linhas:
-        cursor.execute("""
+        valores_insert.append((
+            descricao, tipo, valor, horario, unidade,
+            maquina_id, componente_id, configuracao_id, configuracao_id
+        ))
+
+    if valores_insert:
+        cursor.executemany("""
             INSERT INTO captura (descricao, tipo, valor, data_hora, unidade_medida, maquina_id,
                 componentes_id, configuracao_maquina_maquina_id, configuracao_maquina_componentes_id)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
-        """, (descricao, tipo, valor, horario, unidade, maquina_id, componente_id,
-              configuracao_id, configuracao_id))
+        """, valores_insert)
 
 def capturas_alertas(cursor, conexao, maquina_id, componentes_ativos, empresa_id=None, hostname=None):
     config_slack = obter_config_slack(cursor, empresa_id)
@@ -526,7 +560,10 @@ def voltar():
 
 def captura_continua(parar, pronto=None):
     global ultima_coleta, erro_coleta
+    thread_disco = threading.Thread(target=varredura_disco_segundo_plano, args=(parar,), daemon=True)
+    thread_disco.start()
     while not parar.is_set():
+        inicio_ciclo = time.monotonic()
         conexao = cursor = None
         try:
             informacoes = {}
@@ -583,7 +620,10 @@ def captura_continua(parar, pronto=None):
                     pass
             if pronto is not None:
                 pronto.set()
-        parar.wait(5)
+        tempo_gasto = time.monotonic() - inicio_ciclo
+        tempo_espera = 5.0 - tempo_gasto
+        if tempo_espera > 0:
+            parar.wait(tempo_espera)
 
 
 def consultar_coleta():
