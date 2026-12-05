@@ -218,7 +218,6 @@ def identificacao_maquina(conexao, cursor, informacoes=None):
         SELECT id FROM maquina
         WHERE fkEmpresa = %s
             AND LOWER(REPLACE(REPLACE(TRIM(macAddress), ':', ''), '-', '')) = %s
-        FOR UPDATE
     """
     cursor.execute(sql, (empresa_id, mac.replace(":", "")))
     maquinas = cursor.fetchall()
@@ -236,8 +235,6 @@ def identificacao_maquina(conexao, cursor, informacoes=None):
     if len(maquinas) != 1:
         raise ValueError("O MAC deve corresponder a um único cadastro de máquina.")
     maquina_id = maquinas[0][0]
-    cursor.execute("UPDATE maquina SET hostname = %s, so = %s WHERE id = %s",
-                   (hostname, sistema, maquina_id))
     return maquina_id
 
 
@@ -253,7 +250,7 @@ def obter_componentes(conexao, cursor, maquina_id, informacoes=None):
         cursor.execute("""
             SELECT id, disponibilidade FROM configuracao_maquina
             WHERE maquina_captura_id = %s AND componentes_id = %s
-            ORDER BY data_hora DESC, id DESC LIMIT 1 FOR UPDATE
+            ORDER BY data_hora DESC, id DESC LIMIT 1
         """, (maquina_id, componente_id))
         configuracao = cursor.fetchone()
         if configuracao is not None and configuracao[1] == 1:
@@ -318,14 +315,32 @@ def coletar_memoria():
         "processos_ativos": processos_ativos
     }
 
+ultimo_io_disco = None
+
 def coletar_disco():
+    global ultimo_io_disco
     agora = datetime.now(timezone.utc).replace(tzinfo=None)
     caminho_disco = os.environ.get("SystemDrive", "C:") + "\\" if os.name == "nt" else str(HOST_ROOT)
     disco = p.disk_usage(caminho_disco)
+    instante = time.monotonic()
+    io_disco = p.disk_io_counters()
+    taxa_leitura = taxa_escrita = None
+    if io_disco is not None:
+        atual = (io_disco.read_bytes, io_disco.write_bytes, instante)
+        if ultimo_io_disco is not None:
+            segundos = instante - ultimo_io_disco[2]
+            if segundos > 0:
+                taxa_leitura = max(0, atual[0] - ultimo_io_disco[0]) / segundos / (1024 ** 2)
+                taxa_escrita = max(0, atual[1] - ultimo_io_disco[1]) / segundos / (1024 ** 2)
+        ultimo_io_disco = atual
 
     return {
         "horario": agora,
-        "uso_disco": disco.percent
+        "uso_disco": disco.percent,
+        "disco_livre": disco.free / (1024 ** 3),
+        "taxa_leitura_mib_s": taxa_leitura,
+        "taxa_escrita_mib_s": taxa_escrita,
+        "io_disco_disponivel": io_disco is not None
     }
 
 funcoes_coleta = {
@@ -333,6 +348,134 @@ funcoes_coleta = {
     "memoria": coletar_memoria,
     "disco": coletar_disco
 }
+
+#============== Dashboard individual ================
+PASTAS_IGNORADAS = ("proc", "sys", "dev", "run")
+INTERVALO_PASTAS = 60
+bloqueio_disco_extra = threading.Lock()
+cache_disco_atual = None
+pastas_disco_pendente = None
+
+def coletar_cache_disco():
+    agora = datetime.now(timezone.utc).replace(tzinfo=None)
+    if os.name != "posix":
+        return {
+            "horario": agora,
+            "cache_disco": None
+        }
+    raiz_home = HOST_ROOT / Path.home().relative_to(Path("/"))
+    diretorios_cache = (HOST_ROOT / "var" / "cache", raiz_home / ".cache")
+    total_bytes = 0
+    for diretorio in diretorios_cache:
+        if not diretorio.is_dir():
+            continue
+        for raiz, _, arquivos in os.walk(diretorio, onerror=lambda erro: None):
+            for arquivo in arquivos:
+                caminho = os.path.join(raiz, arquivo)
+                try:
+                    total_bytes += os.path.getsize(caminho)
+                except OSError:
+                    pass
+    return {
+        "horario": agora,
+        "cache_disco": total_bytes / (1024 ** 2)
+    }
+
+def coletar_pastas_raiz():
+    agora = datetime.now(timezone.utc).replace(tzinfo=None)
+    pastas = []
+    for item in os.scandir(HOST_ROOT):
+        if item.name in PASTAS_IGNORADAS or item.is_symlink() or not item.is_dir():
+            continue
+        total = 0
+        try:
+            dispositivo_raiz = os.stat(item.path).st_dev
+        except OSError:
+            continue
+        for raiz, diretorios, arquivos in os.walk(item.path, followlinks=False):
+            diretorios[:] = [nome for nome in diretorios
+                              if not os.path.islink(os.path.join(raiz, nome))]
+            try:
+                if os.stat(raiz).st_dev != dispositivo_raiz:
+                    diretorios.clear()
+                    continue
+            except OSError:
+                diretorios.clear()
+                continue
+            for arquivo in arquivos:
+                try:
+                    caminho = os.path.join(raiz, arquivo)
+                    info = os.stat(caminho, follow_symlinks=False)
+                    if info.st_dev == dispositivo_raiz:
+                        total += getattr(info, "st_blocks", (info.st_size + 511) // 512) * 512
+                except OSError:
+                    pass
+        pastas.append((item.name, total / (1024 ** 2)))
+    return {
+        "horario": agora,
+        "pastas": pastas
+    }
+
+def varredura_disco_segundo_plano(parar):
+    global cache_disco_atual, pastas_disco_pendente
+    ultima_varredura = 0.0
+    while not parar.is_set():
+        novo_cache = coletar_cache_disco()
+        with bloqueio_disco_extra:
+            cache_disco_atual = novo_cache
+
+        agora = time.monotonic()
+        if agora - ultima_varredura >= INTERVALO_PASTAS:
+            novas_pastas = coletar_pastas_raiz()
+            ultima_varredura = time.monotonic()
+            with bloqueio_disco_extra:
+                pastas_disco_pendente = novas_pastas
+
+        parar.wait(10)
+
+
+def capturas_extras_disco(cursor, maquina_id, componentes_ativos, leituras):
+    global pastas_disco_pendente
+    alvo = None
+    for cfg, comp, nome in componentes_ativos:
+        if nome == "Disco":
+            alvo = (cfg, comp)
+            break
+    if alvo is None or "disco" not in leituras:
+        return
+
+    configuracao_id, componente_id = alvo
+    disco = leituras["disco"]
+    with bloqueio_disco_extra:
+        cache = cache_disco_atual
+        pastas = pastas_disco_pendente
+        pastas_disco_pendente = None
+
+    linhas = [("Disco Livre", None, round(disco["disco_livre"], 2), "GiB", disco["horario"])]
+    if disco.get("io_disco_disponivel"):
+        if disco.get("taxa_leitura_mib_s") is not None:
+            linhas.append(("Taxa de transferência", "Leitura", round(disco["taxa_leitura_mib_s"], 3), "MiB/s", disco["horario"]))
+        if disco.get("taxa_escrita_mib_s") is not None:
+            linhas.append(("Taxa de transferência", "Escrita", round(disco["taxa_escrita_mib_s"], 3), "MiB/s", disco["horario"]))
+    if cache is not None and cache.get("cache_disco") is not None:
+        linhas.append(("Cache", "Diretórios de cache", round(cache["cache_disco"], 2), "MiB", cache["horario"]))
+    if pastas is not None:
+        for nome, mb in pastas["pastas"]:
+            linhas.append(("Pasta", f"/{nome}"[:50], round(mb, 2), "MB", pastas["horario"]))
+
+    valores_insert = []
+    for tipo, descricao, valor, unidade, horario in linhas:
+        valores_insert.append((
+            descricao, tipo, valor, horario, unidade,
+            maquina_id, componente_id, configuracao_id, configuracao_id
+        ))
+
+    if valores_insert:
+        cursor.executemany("""
+            INSERT INTO captura (descricao, tipo, valor, data_hora, unidade_medida, maquina_id,
+                componentes_id, configuracao_maquina_maquina_id, configuracao_maquina_componentes_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """, valores_insert)
 
 def capturas_alertas(cursor, conexao, maquina_id, componentes_ativos, empresa_id=None, hostname=None):
     config_slack = obter_config_slack(cursor, empresa_id)
@@ -430,7 +573,10 @@ def voltar():
 
 def captura_continua(parar, pronto=None):
     global ultima_coleta, erro_coleta
+    thread_disco = threading.Thread(target=varredura_disco_segundo_plano, args=(parar,), daemon=True)
+    thread_disco.start()
     while not parar.is_set():
+        inicio_ciclo = time.monotonic()
         conexao = cursor = None
         try:
             informacoes = {}
@@ -441,6 +587,7 @@ def captura_continua(parar, pronto=None):
                 cursor, conexao, maquina_id, componentes,
                 informacoes.get("empresa_id"), informacoes.get("hostname")
             )
+            capturas_extras_disco(cursor, maquina_id, componentes, leituras)
             conexao.commit()
             with bloqueio_coleta:
                 ultima_coleta = {
@@ -486,7 +633,10 @@ def captura_continua(parar, pronto=None):
                     pass
             if pronto is not None:
                 pronto.set()
-        parar.wait(5)
+        tempo_gasto = time.monotonic() - inicio_ciclo
+        tempo_espera = 5.0 - tempo_gasto
+        if tempo_espera > 0:
+            parar.wait(tempo_espera)
 
 
 def consultar_coleta():
@@ -779,6 +929,9 @@ def menu_disco():
 +--------------------------------------------+-----------------------------------------+
 | 1. Consultar uso do disco principal                                                  |
 | 2. Consultar espaço total e livre do disco                                           |
+| 3. Consultar tamanho dos diretórios de cache                                         |
+| 4. Consultar tamanho das pastas da raiz                                              |
+| 5. Consultar taxa de transferência do disco                                          |
 | 0. Para retornar                                                                     |
 +--------------------------------------------+-----------------------------------------+
 """)
@@ -823,6 +976,70 @@ def menu_disco():
 | {:<84} |
 +--------------------------------------------+-----------------------------------------+
 """.format(horarioAtual, t_disc, l_disc))
+            voltar()
+        elif resposta == "5":
+            limpar_menu()
+            dados_disco = ultima_leitura("disco")
+            horarioAtual = horario_local(dados_disco["horario"])
+            leitura = dados_disco.get("taxa_leitura_mib_s")
+            escrita = dados_disco.get("taxa_escrita_mib_s")
+            if not dados_disco.get("io_disco_disponivel", False):
+                taxa_leitura = "Leitura: indisponível neste sistema"
+                taxa_escrita = "Escrita: indisponível neste sistema"
+            elif leitura is None or escrita is None:
+                taxa_leitura = "Leitura: aguardando a próxima coleta"
+                taxa_escrita = "Escrita: aguardando a próxima coleta"
+            else:
+                taxa_leitura = f"Leitura: {leitura:.2f} MiB/s"
+                taxa_escrita = f"Escrita: {escrita:.2f} MiB/s"
+            print("""
++--------------------------------------------+-----------------------------------------+
+|                        TAXA DE TRANSFERÊNCIA DO DISCO                                |
++--------------------------------------------+-----------------------------------------+
+| Horário da captura: {:<64} |
+| {:<84} |
+| {:<84} |
++--------------------------------------------+-----------------------------------------+
+""".format(horarioAtual, taxa_leitura, taxa_escrita))
+            voltar()
+        elif resposta in ("3", "4"):
+            limpar_menu()
+            conexao = cursor = None
+            try:
+                conexao, cursor = conexao_bd()
+                filtro_tipo = "Cache" if resposta == "3" else "Pasta"
+                cursor.execute("""
+                    SELECT c.tipo, c.descricao, c.valor, c.unidade_medida, c.data_hora
+                    FROM captura c
+                    JOIN maquina m ON c.maquina_id = m.id
+                    JOIN empresa e ON m.fkEmpresa = e.id
+                    WHERE e.cnpj = %s AND m.id = %s AND c.tipo = %s
+                    AND c.data_hora = (
+                        SELECT MAX(c2.data_hora)
+                        FROM captura c2
+                        WHERE c2.maquina_id = c.maquina_id AND c2.tipo = %s
+                    )
+                    ORDER BY c.tipo
+                """, (cnpj_da_empresa(), consultar_coleta()["maquina_id"], filtro_tipo, filtro_tipo))
+                resultados = cursor.fetchall()
+                titulo = "TAMANHO DOS DIRETÓRIOS DE CACHE" if resposta == "3" else "TAMANHO DAS PASTAS DA RAIZ"
+                print(f"\n{titulo}")
+                if resultados:
+                    print(tabulate(
+                        [(tipo, descricao, valor, unidade, horario_local(horario))
+                         for tipo, descricao, valor, unidade, horario in resultados],
+                        headers=["Tipo", "Descrição", "Valor", "Unidade", "Horário"],
+                        tablefmt="grid"
+                    ))
+                else:
+                    indisponivel = resposta == "3" and os.name != "posix"
+                    mensagem = "Métrica disponível somente em Linux/Ubuntu." if indisponivel else "Ainda não há capturas disponíveis. Aguarde a próxima coleta."
+                    print(mensagem)
+            finally:
+                if cursor is not None:
+                    cursor.close()
+                if conexao is not None:
+                    conexao.close()
             voltar()
         elif resposta == "0":
             limpar_menu()
